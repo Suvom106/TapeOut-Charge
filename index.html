@@ -65,11 +65,8 @@
         background-size: 28px 28px;
         color: var(--ink);
         line-height: 1.45;
-        animation: gridPan 14s linear infinite;
-      }
-      @keyframes gridPan {
-        from { background-position: 0 0, 0 0, 0 0; }
-        to { background-position: 0 56px, 56px 0, 0 0; }
+        /* perf: the page grid stays static — animating background-position
+           repainted the whole page every frame and fought the WebGL canvas */
       }
       .wrap { max-width: 880px; margin: 0 auto; padding: 18px 16px 34px; }
 
@@ -140,8 +137,8 @@
 
       .hud {
         position: absolute; z-index: 3; display: flex; align-items: center; gap: 9px;
-        background: rgba(8, 10, 14, 0.72); border: 1px solid rgba(255,255,255,0.16);
-        border-radius: 10px; padding: 7px 10px; backdrop-filter: blur(3px);
+        background: rgba(8, 10, 14, 0.85); border: 1px solid rgba(255,255,255,0.16);
+        border-radius: 10px; padding: 7px 10px;
       }
       .hud-player { left: 10px; bottom: 10px; }
       .hud-opp { right: 10px; bottom: 10px; flex-direction: row-reverse; }
@@ -200,8 +197,8 @@
         position: absolute; z-index: 6; top: 10px; right: 10px;
         width: 42px; height: 42px; border-radius: 50%; cursor: pointer;
         display: grid; place-items: center;
-        background: rgba(8, 10, 14, 0.72); border: 1px solid rgba(255,255,255,0.22); color: #f4f4f2;
-        backdrop-filter: blur(3px); transition: transform 0.1s ease, border-color 0.15s ease;
+        background: rgba(8, 10, 14, 0.85); border: 1px solid rgba(255,255,255,0.22); color: #f4f4f2;
+        transition: transform 0.1s ease, border-color 0.15s ease;
       }
       .sound-btn:active { transform: scale(0.9); }
       .sound-btn svg { width: 21px; height: 21px; }
@@ -361,7 +358,7 @@
       .move .icon { transition: transform 0.15s ease; }
       .move:hover:not(:disabled) .icon, .move:focus-visible:not(:disabled) .icon { transform: scale(1.1) rotate(-3deg); }
       .move.attack:not(:disabled) { animation: attackPulse 1.5s ease-in-out infinite; }
-      @keyframes attackPulse { 0%, 100% { box-shadow: var(--shadow); } 50% { box-shadow: 0 0 0 5px var(--red-soft), var(--shadow); } }
+      @keyframes attackPulse { 0%, 100% { border-color: var(--line); } 50% { border-color: var(--red); } }
       .move.mine:not(:disabled) .icon { animation: iconBob 2.2s ease-in-out infinite; }
       @keyframes iconBob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
       .o-slot.pop, .o-result.pop { animation: outcomePop 0.45s cubic-bezier(0.2, 1.8, 0.4, 1); }
@@ -370,7 +367,7 @@
       @keyframes bannerIn { 0% { transform: translateY(16px) scale(0.95); opacity: 0; } 100% { transform: translateY(0) scale(1); opacity: 1; } }
       .end-overlay.champ .end-icon { animation: iconBob 1.2s ease-in-out infinite; }
       .rung.active { animation: rungPulse 1.5s ease-in-out infinite; }
-      @keyframes rungPulse { 0%, 100% { box-shadow: var(--shadow); } 50% { box-shadow: 0 0 0 4px var(--amber-soft), var(--shadow); } }
+      @keyframes rungPulse { 0%, 100% { outline-color: var(--amber); } 50% { outline-color: var(--amber-bright); } }
       .hud.bump { animation: pipPop 0.4s ease; }
 
       @media (max-width: 620px) {
@@ -514,6 +511,33 @@
         var mount = document.getElementById("stage3d");
         var errBox = document.getElementById("gl-error");
         var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        /* ---------- Performance tiers ----------
+           Phones / touch devices and weak hardware get the "low" tier:
+           no MSAA, a lower pixel-ratio cap, fewer lights and particles,
+           and lighter geometry. Desktops keep the full look. An adaptive
+           governor in loop() steps the pixel ratio down further if the
+           frame rate still sags, so the game smooths itself out instead
+           of stuttering. Rendering also pauses while the tab is hidden
+           or the arena is scrolled off-screen. */
+        var Q = (function () {
+          var coarse = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+          var cores = navigator.hardwareConcurrency || 4;
+          var mem = navigator.deviceMemory || 4;
+          var low = coarse || cores <= 2 || mem <= 2;
+          return {
+            low: low,
+            prCap: low ? 1.35 : 1.6,
+            fxScale: low ? 0.5 : 0.85,
+            moteN: low ? 55 : 115,
+            mote2N: low ? 36 : 80
+          };
+        })();
+        var pageVisible = !document.hidden;
+        var stageVisible = true;
+        document.addEventListener("visibilitychange", function () { pageVisible = !document.hidden; });
+        if ("IntersectionObserver" in window) {
+          new IntersectionObserver(function (es) { stageVisible = !es.length || es[0].isIntersecting; }, { threshold: 0.02 }).observe(wrap);
+        }
 
         var S = null;              // scene state, set by init()
         var pendingOpp = "ryan";   // applied once ready
@@ -541,11 +565,15 @@
           if (typeof THREE === "undefined") { showError("three.js"); return; }
           var renderer;
           try {
-            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer = new THREE.WebGLRenderer({ antialias: !Q.low, powerPreference: "high-performance", stencil: false });
           } catch (e) { showError("WebGL"); return; }
-          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
-          renderer.shadowMap.enabled = true;
-          renderer.shadowMap.type = THREE.PCFShadowMap;
+          var startPR = Math.min(window.devicePixelRatio || 1, Q.prCap);
+          renderer.setPixelRatio(startPR);
+          /* perf: shadows are OFF — no mesh in this scene ever set
+             castShadow, so the shadow pass rendered a depth map every
+             frame that nothing used. Removing it changes nothing on
+             screen and frees a whole render pass. */
+          renderer.shadowMap.enabled = false;
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
           renderer.toneMappingExposure = 1.15;
           if ("outputColorSpace" in renderer && THREE.SRGBColorSpace) renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -585,16 +613,11 @@
           scene.add(new THREE.AmbientLight(0x99aacc, 0.85));
           var key = new THREE.DirectionalLight(0xfff1dd, 2.6);
           key.position.set(3.5, 7, 5);
-          key.castShadow = true;
-          key.shadow.mapSize.set(512, 512);
-          key.shadow.camera.left = -6; key.shadow.camera.right = 6;
-          key.shadow.camera.top = 7; key.shadow.camera.bottom = -2;
-          key.shadow.bias = -0.0004;
           scene.add(key);
           var rimBlue = new THREE.PointLight(0x3d8bff, 26, 15); rimBlue.position.set(-5.5, 3.4, -2.5); scene.add(rimBlue);
           var rimRed = new THREE.PointLight(0xff5a2a, 26, 15); rimRed.position.set(5.5, 3.4, -2.5); scene.add(rimRed);
           BG.rimBlue = rimBlue; BG.rimRed = rimRed;
-          var frontFill = new THREE.PointLight(0xffe6c4, 11, 16); frontFill.position.set(0, 2.6, 6); scene.add(frontFill);
+          if (!Q.low) { var frontFill = new THREE.PointLight(0xffe6c4, 11, 16); frontFill.position.set(0, 2.6, 6); scene.add(frontFill); }
 
           function floorTexture() {
             var c = document.createElement("canvas"); c.width = 1024; c.height = 1024;
@@ -617,17 +640,17 @@
             return t;
           }
           var floor = new THREE.Mesh(
-            new THREE.CircleGeometry(9.5, 48),
+            new THREE.CircleGeometry(9.5, 36),
             new THREE.MeshStandardMaterial({ map: floorTexture(), roughness: 0.6, metalness: 0.25 })
           );
           floor.rotation.x = -Math.PI / 2;
-          floor.receiveShadow = true;
           scene.add(floor);
           var haze = new THREE.Mesh(
-            new THREE.CylinderGeometry(9.4, 9.4, 7, 40, 1, true),
+            new THREE.CylinderGeometry(9.4, 9.4, 7, 24, 1, true),
             new THREE.MeshBasicMaterial({ color: 0x0a0d13, transparent: true, opacity: 0.55, side: THREE.BackSide, depthWrite: false })
           );
           haze.position.y = 3.4; scene.add(haze);
+          BG.haze = haze;
 
           function dotTexture(r, g2, b) {
             r = r == null ? 255 : r; g2 = g2 == null ? 190 : g2; b = b == null ? 120 : b;
@@ -642,7 +665,7 @@
           }
           var moteGeo = new THREE.BufferGeometry();
           var motePos = [];
-          for (var m = 0; m < 115; m++) motePos.push((Math.random() - 0.5) * 15, Math.random() * 5.5 + 0.3, (Math.random() - 0.5) * 9 - 0.5);
+          for (var m = 0; m < Q.moteN; m++) motePos.push((Math.random() - 0.5) * 15, Math.random() * 5.5 + 0.3, (Math.random() - 0.5) * 9 - 0.5);
           moteGeo.setAttribute("position", new THREE.Float32BufferAttribute(motePos, 3));
           var motes = new THREE.Points(moteGeo, new THREE.PointsMaterial({ map: dotTexture(), size: 0.17, transparent: true, opacity: 0.75, depthWrite: false, blending: THREE.AdditiveBlending }));
           scene.add(motes);
@@ -681,7 +704,7 @@
           }
           var facadeMats = [0, 0.37, 0.71].map(function (o) {
             var ft = facadeTexture(o);
-            return new THREE.MeshStandardMaterial({ map: ft, emissive: 0xbfd0e8, emissiveMap: ft, emissiveIntensity: 0.55, roughness: 0.92, metalness: 0.08 });
+            return new THREE.MeshBasicMaterial({ map: ft, color: 0xaebdd6 });
           });
           var skyline = new THREE.Group();
           for (var bi = 0; bi < 26; bi++) {
@@ -706,11 +729,11 @@
           scene.add(skyline);
 
           var haloMat = new THREE.MeshBasicMaterial({ color: 0xff4a2a, transparent: true, opacity: 0.5 });
-          var halo1 = new THREE.Mesh(new THREE.TorusGeometry(3.6, 0.028, 8, 80), haloMat);
+          var halo1 = new THREE.Mesh(new THREE.TorusGeometry(3.6, 0.028, 6, 48), haloMat);
           halo1.position.set(0, 2.7, -5.6); halo1.rotation.x = 0.5;
           scene.add(halo1);
           var haloMat2 = new THREE.MeshBasicMaterial({ color: 0xff4a2a, transparent: true, opacity: 0.32 });
-          var halo2 = new THREE.Mesh(new THREE.TorusGeometry(2.65, 0.02, 8, 72), haloMat2);
+          var halo2 = new THREE.Mesh(new THREE.TorusGeometry(2.65, 0.02, 6, 44), haloMat2);
           halo2.position.set(0, 2.7, -5.6); halo2.rotation.x = -0.35;
           scene.add(halo2);
           BG.halo1 = halo1; BG.halo2 = halo2; BG.haloMat = haloMat; BG.haloMat2 = haloMat2;
@@ -724,15 +747,20 @@
 
           var mote2Geo = new THREE.BufferGeometry();
           var mote2Pos = [];
-          for (var m2 = 0; m2 < 80; m2++) mote2Pos.push((Math.random() - 0.5) * 24, Math.random() * 7 + 0.4, -Math.random() * 8 - 0.5);
+          for (var m2 = 0; m2 < Q.mote2N; m2++) mote2Pos.push((Math.random() - 0.5) * 24, Math.random() * 7 + 0.4, -Math.random() * 8 - 0.5);
           mote2Geo.setAttribute("position", new THREE.Float32BufferAttribute(mote2Pos, 3));
           var motes2 = new THREE.Points(mote2Geo, new THREE.PointsMaterial({ map: whiteDot, color: 0x8fb8ff, size: 0.3, transparent: true, opacity: 0.38, depthWrite: false, blending: THREE.AdditiveBlending }));
           scene.add(motes2);
           BG.motes2 = motes2;
 
-          var sweep = new THREE.PointLight(0xff4a2a, 10, 22);
-          sweep.position.set(-6, 3.4, -3.5);
-          scene.add(sweep);
+          /* the sweeping accent light is desktop-only: every extra point
+             light raises the cost of every lit material in the scene */
+          var sweep = null;
+          if (!Q.low) {
+            sweep = new THREE.PointLight(0xff4a2a, 10, 22);
+            sweep.position.set(-6, 3.4, -3.5);
+            scene.add(sweep);
+          }
           BG.sweep = sweep;
 
           /* floor circuit traces: PCB runs out from the arena centre,
@@ -798,19 +826,18 @@
                The pedestal lives in the scene, not in grp, so the fighter's
                bounce / lunge / KO-fall animation never moves the ring. */
             var pedestal = new THREE.Mesh(
-              new THREE.CylinderGeometry(1.08, 1.22, RING_H, 40),
+              new THREE.CylinderGeometry(1.08, 1.22, RING_H, 28),
               new THREE.MeshStandardMaterial({ color: 0x171c26, roughness: 0.45, metalness: 0.55 })
             );
             pedestal.position.y = RING_H / 2;
-            pedestal.receiveShadow = true;
             scene.add(pedestal);
             var ringMat = new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.9 });
-            var ring = new THREE.Mesh(new THREE.TorusGeometry(0.94, 0.038, 10, 56), ringMat);
+            var ring = new THREE.Mesh(new THREE.TorusGeometry(0.94, 0.038, 8, 40), ringMat);
             ring.rotation.x = Math.PI / 2;
             ring.position.y = RING_H + 0.012;
             scene.add(ring);
             var ringGlowMat = new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false });
-            var ringGlow = new THREE.Mesh(new THREE.TorusGeometry(0.94, 0.11, 10, 56), ringGlowMat);
+            var ringGlow = new THREE.Mesh(new THREE.TorusGeometry(0.94, 0.11, 8, 40), ringGlowMat);
             ringGlow.rotation.x = Math.PI / 2;
             ringGlow.position.y = RING_H + 0.012;
             scene.add(ringGlow);
@@ -848,7 +875,7 @@
             var orbs = [];
             for (var i = 0; i < 5; i++) {
               var orb = new THREE.Mesh(
-                new THREE.SphereGeometry(0.085, 16, 12),
+                new THREE.SphereGeometry(0.085, 10, 8),
                 new THREE.MeshStandardMaterial({ color: 0x2a2f38, roughness: 0.5, metalness: 0.3 })
               );
               orb.position.set(-0.56 + i * 0.28, SPR.h + 0.3, 0.1);
@@ -864,8 +891,12 @@
               tilt.add(shard); shards.push(shard);
             }
             var shield = new THREE.Mesh(
-              new THREE.SphereGeometry(1.58, 26, 18),
-              new THREE.MeshPhysicalMaterial({ color: 0x2dd4bf, transparent: true, opacity: 0, roughness: 0.08, metalness: 0, transmission: 0.4, depthWrite: false })
+              new THREE.SphereGeometry(1.58, 18, 12),
+              /* perf: was MeshPhysicalMaterial with transmission — that made
+                 three.js re-render the whole scene into a transmission
+                 target every frame. A plain translucent bubble reads the
+                 same at gameplay size and costs almost nothing. */
+              new THREE.MeshBasicMaterial({ color: 0x2dd4bf, transparent: true, opacity: 0, depthWrite: false })
             );
             shield.position.y = 1.42;
             shield.renderOrder = 6;
@@ -936,7 +967,7 @@
           }
 
           var bolts = [];
-          var boltGeo = new THREE.SphereGeometry(0.11, 12, 10);
+          var boltGeo = new THREE.SphereGeometry(0.11, 10, 8);
           function fireBolt(fromF, toF, color) {
             var b = new THREE.Mesh(boltGeo, new THREE.MeshBasicMaterial({ color: color }));
             var from = new THREE.Vector3(fromF.grp.position.x * 0.82, 2.0, 0.4);
@@ -944,14 +975,19 @@
             b.position.copy(from);
             b.scale.set(1.6, 0.7, 0.7);
             scene.add(b);
-            var glow = new THREE.PointLight(color, 8, 4);
+            /* perf: the glow is an additive sprite, NOT a PointLight.
+               Adding/removing a light changes the scene light count, which
+               made three.js recompile every lit material's shader mid-fight
+               — that recompile hitch was a big part of the attack stutter. */
+            var glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: whiteDot, color: color, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
+            glow.scale.set(1.5, 1.5, 1);
             glow.position.copy(from);
             scene.add(glow);
             bolts.push({ mesh: b, glow: glow, from: from, to: to, t: 0 });
           }
           function fighter(side) { return side === "player" ? player : opp; }
 
-          S = { renderer: renderer, scene: scene, camera: camera, camBase: camBase, player: player, opp: opp, motes: motes, bolts: bolts };
+          S = { renderer: renderer, scene: scene, camera: camera, camBase: camBase, player: player, opp: opp, motes: motes, bolts: bolts, pr: startPR, govFrames: 0, govEma: 16, govSteps: 0 };
           api.ready = true;
           api.setOpponent = function (id) { pendingOpp = id; setOpponent(id); };
           api.setCharge = function (p, o) { pendingCharge = [p, o]; setCharge(p, o); };
@@ -1080,6 +1116,7 @@
         window.addEventListener("resize", resize);
 
         var clock = null;
+        var bgTick = 0;
         function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
 
         /* ---------- Particle FX + camera shake (IIFE scope: shared by the
@@ -1099,11 +1136,22 @@
         function slowMo(sec) { if (!reduced) timeFx.slowT = Math.max(timeFx.slowT, sec); }
         var _fxGeo = null;
         function fxGeo() { if (!_fxGeo) _fxGeo = new THREE.SphereGeometry(0.06, 8, 6); return _fxGeo; }
+        /* shared FX geometries: bursts used to allocate (and dispose) a new
+           Torus/Cylinder geometry for every single effect — that churn was
+           a steady source of GC hitches. Geometry is now created once and
+           shared; only the per-effect material is disposed. */
+        var _ringGeo = null, _slashGeo = null, _waveGeo = null, _pillarGeo = null;
+        function fxRingGeo() { if (!_ringGeo) _ringGeo = new THREE.TorusGeometry(0.5, 0.028, 6, 32); return _ringGeo; }
+        function fxSlashGeo() { if (!_slashGeo) _slashGeo = new THREE.TorusGeometry(1.0, 0.05, 6, 24, Math.PI * 0.9); return _slashGeo; }
+        function fxWaveGeo() { if (!_waveGeo) _waveGeo = new THREE.TorusGeometry(0.5, 0.03, 6, 36); return _waveGeo; }
+        function fxPillarGeo() { if (!_pillarGeo) _pillarGeo = new THREE.CylinderGeometry(0.55, 0.8, 3.4, 14, 1, true); return _pillarGeo; }
         function addShake(amp, dur) { shake.t = 0; shake.dur = dur; shake.amp = reduced ? amp * 0.3 : amp; }
         function fighterPos(f, y) { return { x: f.grp.position.x, y: y == null ? 1.9 : y, z: 0.55 }; }
         function spawnBurst(x, y, z, color, count, speed, life) {
           if (!S || typeof THREE === "undefined") return;
+          count = Math.max(1, Math.round(count * Q.fxScale));
           if (reduced) count = Math.min(5, count);
+          if (fxParts.length > 130) return;   // cap live particles: no pile-up hitches
           for (var i = 0; i < count; i++) {
             var mesh = new THREE.Mesh(fxGeo(), new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 1 }));
             var a = Math.random() * Math.PI * 2, up = Math.random() * 0.9 + 0.15, sp = speed * (0.35 + Math.random() * 0.85);
@@ -1117,7 +1165,7 @@
         function spawnRing(x, y, z, color) {
           if (!S || typeof THREE === "undefined" || reduced) return;
           var mesh = new THREE.Mesh(
-            new THREE.TorusGeometry(0.5, 0.028, 8, 40),
+            fxRingGeo(),
             new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 0.8 })
           );
           mesh.position.set(x, y, z);
@@ -1127,7 +1175,7 @@
         function spawnSlash(x, y, z, color, flip) {
           if (!S || typeof THREE === "undefined" || reduced) return;
           var mesh = new THREE.Mesh(
-            new THREE.TorusGeometry(1.0, 0.05, 8, 30, Math.PI * 0.9),
+            fxSlashGeo(),
             new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 0.95 })
           );
           mesh.position.set(x, y, z);
@@ -1143,7 +1191,9 @@
         function pixGeo() { if (!_pixGeo) _pixGeo = new THREE.BoxGeometry(0.09, 0.09, 0.09); return _pixGeo; }
         function spawnPixels(x, y, z, color, count, speed) {
           if (!S || typeof THREE === "undefined") return;
+          count = Math.max(1, Math.round(count * Q.fxScale));
           if (reduced) count = Math.min(6, count);
+          if (fxPixels.length > 90) return;
           for (var i = 0; i < count; i++) {
             var mesh = new THREE.Mesh(pixGeo(), new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 1 }));
             var a = Math.random() * Math.PI * 2, sp = speed * (0.4 + Math.random() * 0.9);
@@ -1159,7 +1209,7 @@
         function spawnWave(x, z, color) {
           if (!S || typeof THREE === "undefined" || reduced) return;
           var mesh = new THREE.Mesh(
-            new THREE.TorusGeometry(0.5, 0.03, 8, 44),
+            fxWaveGeo(),
             new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 0.75 })
           );
           mesh.rotation.x = Math.PI / 2;
@@ -1170,7 +1220,7 @@
         function spawnPillar(x, z, color) {
           if (!S || typeof THREE === "undefined" || reduced) return;
           var mesh = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.55, 0.8, 3.4, 20, 1, true),
+            fxPillarGeo(),
             new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending })
           );
           mesh.position.set(x, 1.85, z);
@@ -1199,7 +1249,7 @@
             var r = fxRings[j];
             r.life += dt;
             if (r.life >= r.max) {
-              S.scene.remove(r.mesh); r.mesh.geometry.dispose(); r.mesh.material.dispose(); fxRings.splice(j, 1);
+              S.scene.remove(r.mesh); r.mesh.material.dispose(); fxRings.splice(j, 1);
             } else {
               var rk = r.life / r.max;
               var rs = 0.4 + rk * 2.6;
@@ -1211,7 +1261,7 @@
             var sl = fxSlashes[s3];
             sl.life += dt;
             if (sl.life >= sl.max) {
-              S.scene.remove(sl.mesh); sl.mesh.geometry.dispose(); sl.mesh.material.dispose(); fxSlashes.splice(s3, 1);
+              S.scene.remove(sl.mesh); sl.mesh.material.dispose(); fxSlashes.splice(s3, 1);
             } else {
               var sk3 = sl.life / sl.max;
               var ss3 = 0.5 + sk3 * 1.15;
@@ -1243,7 +1293,7 @@
             var w2 = fxWaves[wv];
             w2.life += dt;
             if (w2.life >= w2.max) {
-              S.scene.remove(w2.mesh); w2.mesh.geometry.dispose(); w2.mesh.material.dispose(); fxWaves.splice(wv, 1);
+              S.scene.remove(w2.mesh); w2.mesh.material.dispose(); fxWaves.splice(wv, 1);
             } else {
               var wk = w2.life / w2.max;
               var ws = 0.5 + (1 - Math.pow(1 - wk, 3)) * 4.4;
@@ -1255,7 +1305,7 @@
             var pl = fxPillars[p3];
             pl.life += dt;
             if (pl.life >= pl.max) {
-              S.scene.remove(pl.mesh); pl.mesh.geometry.dispose(); pl.mesh.material.dispose(); fxPillars.splice(p3, 1);
+              S.scene.remove(pl.mesh); pl.mesh.material.dispose(); fxPillars.splice(p3, 1);
             } else {
               var pk3 = pl.life / pl.max;
               var ps3 = 0.7 + pk3 * 0.9;
@@ -1280,7 +1330,7 @@
         function prepTex(tex) {
           if (typeof THREE !== "undefined") {
             if ("colorSpace" in tex && THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
-            tex.anisotropy = 4;
+            tex.anisotropy = Q.low ? 2 : 4;
           }
           return tex;
         }
@@ -1534,9 +1584,30 @@
         function loop() {
           requestAnimationFrame(loop);
           if (!S) return;
+          /* paused off-screen / tab hidden: keep the rAF chain alive but
+             skip all rendering work (the clock delta is clamped on resume) */
+          if (!pageVisible || !stageVisible) return;
           try {
             if (!clock) clock = new THREE.Clock();
             var rawDt = Math.min(clock.getDelta(), 0.05);
+            /* adaptive governor: if frames stay slow, step the render
+               resolution down (and finally shed the haze + far dust)
+               instead of stuttering on at full cost */
+            S.govEma = S.govEma * 0.96 + rawDt * 1000 * 0.04;
+            if (++S.govFrames > 110) {
+              S.govFrames = 0;
+              if (S.govEma > 21 && S.govSteps < 3) {
+                S.govSteps++;
+                if (S.govSteps <= 2 && S.pr > 1.02) {
+                  S.pr = Math.max(1, S.pr - 0.25);
+                  S.renderer.setPixelRatio(S.pr);
+                  resize();
+                } else {
+                  if (BG.haze) BG.haze.visible = false;
+                  if (BG.motes2) BG.motes2.visible = false;
+                }
+              }
+            }
             var dt = rawDt;
             if (timeFx.stopT > 0) { timeFx.stopT -= rawDt; dt = rawDt * 0.06; }
             else if (timeFx.slowT > 0) { timeFx.slowT -= rawDt; dt = rawDt * 0.32; }
@@ -1549,6 +1620,7 @@
               if (b.t >= 1) {
                 S.scene.remove(b.mesh); S.scene.remove(b.glow);
                 b.mesh.material.dispose();
+                if (b.glow.material) b.glow.material.dispose();
                 S.bolts.splice(i, 1);
                 spawnBurst(b.to.x, b.to.y, 0.7, 0xffc37a, 10, 2.1, 0.45);
                 spawnSlash(b.to.x, b.to.y + 0.1, 0.78, 0xffd9a0, b.to.x < 0 ? 1 : -1);
@@ -1559,7 +1631,8 @@
                 b.glow.position.copy(b.mesh.position);
                 var pulse = 1 + Math.sin(b.t * 22) * 0.25;
                 b.mesh.scale.set(1.6 * pulse, 0.7 * pulse, 0.7 * pulse);
-                if (Math.random() < 0.65) spawnBurst(b.mesh.position.x, b.mesh.position.y, 0.5, 0xffa04d, 1, 0.25, 0.3);
+                b.glow.scale.set(1.5 * pulse, 1.5 * pulse, 1);
+                if (Math.random() < 0.4) spawnBurst(b.mesh.position.x, b.mesh.position.y, 0.5, 0xffa04d, 1, 0.25, 0.3);
               }
             }
             updateFX(dt);
@@ -1581,21 +1654,30 @@
               BG.beacons.forEach(function (bc) {
                 bc.material.opacity = 0.2 + 0.8 * Math.max(0, Math.sin(t * 1.4 + bc.userData.phase));
               });
-              BG.sweep.position.x = Math.sin(t * 0.32) * 6.5;
-              BG.sweep.intensity = 9 + Math.sin(t * 0.9) * 2.5;
+              if (BG.sweep) {
+                BG.sweep.position.x = Math.sin(t * 0.32) * 6.5;
+                BG.sweep.intensity = 9 + Math.sin(t * 0.9) * 2.5;
+              }
               if (BG.rimBlue) BG.rimBlue.intensity = 26 + Math.sin(t * 1.3) * 5;
               if (BG.rimRed) BG.rimRed.intensity = 26 + Math.cos(t * 1.1) * 5;
-              BG.motes2.rotation.y = -t * 0.008;
-              BG.motes2.position.y = Math.sin(t * 0.3) * 0.15;
-              var posAttr = BG.pulseGeo.getAttribute("position");
-              BG.pulseData.forEach(function (pd2, pIdx2) {
-                pd2.u += pd2.speed * dt; if (pd2.u > 1) pd2.u -= 1;
-                var pts2 = BG.paths[pd2.path];
-                var fi2 = pd2.u * (pts2.length - 1), i02 = Math.floor(fi2), fr2 = fi2 - i02;
-                var qA = pts2[i02], qB = pts2[Math.min(i02 + 1, pts2.length - 1)];
-                posAttr.setXYZ(pIdx2, qA.x + (qB.x - qA.x) * fr2, 0.05, qA.z + (qB.z - qA.z) * fr2);
-              });
-              posAttr.needsUpdate = true;
+              if (BG.motes2) {
+                BG.motes2.rotation.y = -t * 0.008;
+                BG.motes2.position.y = Math.sin(t * 0.3) * 0.15;
+              }
+              /* floor data pulses: the position buffer re-uploads to the GPU
+                 on every update, so the low tier updates it at half rate */
+              bgTick++;
+              if (!Q.low || bgTick % 2 === 0) {
+                var posAttr = BG.pulseGeo.getAttribute("position");
+                BG.pulseData.forEach(function (pd2, pIdx2) {
+                  pd2.u += pd2.speed * dt * (Q.low ? 2 : 1); if (pd2.u > 1) pd2.u -= 1;
+                  var pts2 = BG.paths[pd2.path];
+                  var fi2 = pd2.u * (pts2.length - 1), i02 = Math.floor(fi2), fr2 = fi2 - i02;
+                  var qA = pts2[i02], qB = pts2[Math.min(i02 + 1, pts2.length - 1)];
+                  posAttr.setXYZ(pIdx2, qA.x + (qB.x - qA.x) * fr2, 0.05, qA.z + (qB.z - qA.z) * fr2);
+                });
+                posAttr.needsUpdate = true;
+              }
               BG.waveT += dt;
               if (BG.waveT > 2.8) {
                 BG.waveT = 0; BG.waveFlip = !BG.waveFlip;
@@ -1755,16 +1837,32 @@
         };
         var SFX_VOL = { click: 0.28, mine: 0.5, full: 0.45, attack: 0.48, shield: 0.45, blocked: 0.5, hit: 0.55, clash: 0.53, ko: 0.55, win: 0.5, lose: 0.48, next: 0.4 };
         var sfxPreloaded = false;
+        /* perf: sounds are pooled — two reusable <audio> elements per file,
+           created and decoded once. The old code built a brand-new Audio
+           from a giant base64 data URI on every single tap, so each move
+           paid a fresh base64 parse + mp3 decode right in the tap moment. */
+        var sfxPool = {};
+        function sfxPoolFor(url) {
+          if (!sfxPool[url]) {
+            sfxPool[url] = [];
+            for (var pi2 = 0; pi2 < 2; pi2++) { var pa = new Audio(); pa.preload = "auto"; pa.src = url; sfxPool[url].push(pa); }
+          }
+          return sfxPool[url];
+        }
         function preloadSfx() {
           if (sfxPreloaded) return; sfxPreloaded = true;
           Object.keys(SFX_FILES).forEach(function (k) {
-            SFX_FILES[k].forEach(function (u) { var a = new Audio(); a.preload = "auto"; a.src = u; });
+            SFX_FILES[k].forEach(function (u) { sfxPoolFor(u); });
           });
         }
         function playSfxFile(url, vol, delayMs) {
           setTimeout(function () {
             try {
-              var a = new Audio(url);
+              var pool = sfxPoolFor(url);
+              var a = null;
+              for (var i2 = 0; i2 < pool.length; i2++) { if (pool[i2].paused || pool[i2].ended) { a = pool[i2]; break; } }
+              if (!a) a = pool[0];
+              try { a.pause(); a.currentTime = 0; } catch (e2) {}
               a.volume = vol;
               var p = a.play();
               if (p && p.catch) p.catch(function () {});
